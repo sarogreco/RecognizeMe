@@ -191,6 +191,14 @@ nonisolated extension KeystrokeEventPosting {
     }
 }
 
+/// Which system password prompt a focus checker is allowed to type into.
+nonisolated enum PasswordPromptTarget: Equatable, Sendable {
+    /// `loginwindow`'s password box while the session is locked.
+    case lockScreen
+    /// macOS authorization dialogs while the session is unlocked.
+    case authorizationDialog
+}
+
 // MARK: - Production macOS Accessibility Focus Checker
 
 nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Sendable {
@@ -206,6 +214,7 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
         .maskShift,
     ]
 
+    let target: PasswordPromptTarget
     let requireLockedSession: Bool
     let allowSelfProcessForTesting: Bool
     let permitsControlProvider: @Sendable () -> Bool
@@ -219,6 +228,7 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
     private let focusCache = Mutex<FocusCache>(FocusCache())
 
     init(
+        target: PasswordPromptTarget = .lockScreen,
         requireLockedSession: Bool = true,
         allowSelfProcessForTesting: Bool = false,
         permitsControlProvider: @escaping @Sendable () -> Bool = {
@@ -235,7 +245,8 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
         },
         focusedSecureFieldOverrideForTesting: (@Sendable () -> PasswordFocusCheckResult)? = nil
     ) {
-        self.requireLockedSession = requireLockedSession
+        self.target = target
+        self.requireLockedSession = target == .lockScreen && requireLockedSession
         self.allowSelfProcessForTesting = allowSelfProcessForTesting
         self.permitsControlProvider = permitsControlProvider
         self.isSessionLockedProvider = isSessionLockedProvider
@@ -250,8 +261,13 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
         permitsControlProvider()
     }
 
+    /// Whether the session is in the lock state this target requires: locked for the lock screen,
+    /// unlocked for authorization dialogs.
     func isSessionLocked() -> Bool {
-        !requireLockedSession || isSessionLockedProvider()
+        if target == .authorizationDialog {
+            return !isSessionLockedProvider()
+        }
+        return !requireLockedSession || isSessionLockedProvider()
     }
 
     func isLockUIShowing() -> Bool {
@@ -303,8 +319,8 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
             return .notFocused(.accessibilityNotTrusted, detail: "lock_screen_control_not_authorized")
         }
 
-        if requireLockedSession && !isSessionLockedProvider() {
-            return .notFocused(.sessionNotLocked, detail: "CGSSessionScreenIsLocked=false")
+        if !isSessionLocked() {
+            return .notFocused(.sessionNotLocked, detail: "sessionLockStateMismatch")
         }
 
         if let override = focusedSecureFieldOverrideForTesting {
@@ -325,6 +341,12 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
         }
         if requireLockedSession && !allowSelfProcessForTesting {
             guard Self.isTrustedLoginWindowProcess(pid: ownerPID) else {
+                return .notFocused(.focusedElementNotLoginWindow, detail: "ownerPID=\(ownerPID)")
+            }
+        }
+        if target == .authorizationDialog && !allowSelfProcessForTesting {
+            guard Self.isTrustedAuthorizationDialogProcess(pid: ownerPID)
+                    || Self.isLocalAuthenticationSheetField(focusedElement, ownerPID: ownerPID) else {
                 return .notFocused(.focusedElementNotLoginWindow, detail: "ownerPID=\(ownerPID)")
             }
         }
@@ -369,8 +391,8 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
         guard permitsLockScreenControl() else {
             return .notFocused(.accessibilityNotTrusted, detail: "lock_screen_control_not_authorized")
         }
-        if requireLockedSession && !isSessionLockedProvider() {
-            return .notFocused(.sessionNotLocked, detail: "CGSSessionScreenIsLocked=false")
+        if !isSessionLocked() {
+            return .notFocused(.sessionNotLocked, detail: "sessionLockStateMismatch")
         }
 
         let cached = focusCache.withLock { $0 }
@@ -435,6 +457,80 @@ nonisolated final class SystemPasswordFocusChecker: PasswordFocusChecking, Senda
         guard rc == 0, size == MemoryLayout<kinfo_proc>.size else { return nil }
         let tv = info.kp_proc.p_starttime
         return (tv.tv_sec, tv.tv_usec)
+    }
+
+    /// Apple-signed processes that draw macOS password prompts. Verified by code signature on every
+    /// call, never by process name.
+    nonisolated(unsafe) private static let authorizationDialogRequirement: SecRequirement? = {
+        let expr = #"anchor apple and (identifier "com.apple.SecurityAgent" or identifier "com.apple.LocalAuthentication.UIAgent")"# as CFString
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString(expr, [], &req) == errSecSuccess else {
+            return nil
+        }
+        return req
+    }()
+
+    nonisolated(unsafe) private static let appleSystemRequirement: SecRequirement? = {
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString("anchor apple" as CFString, [], &req) == errSecSuccess else {
+            return nil
+        }
+        return req
+    }()
+
+    nonisolated(unsafe) private static let localAuthenticationServiceRequirement: SecRequirement? = {
+        let expr = #"anchor apple and identifier "com.apple.LocalAuthenticationRemoteService""# as CFString
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString(expr, [], &req) == errSecSuccess else {
+            return nil
+        }
+        return req
+    }()
+
+    /// Password sheets embedded in an app (e.g. System Settings): the field belongs to the host
+    /// process, so it is accepted only when the host is Apple's AND Apple's LocalAuthentication view
+    /// service reports that exact element as its own focus. Wi-Fi, account and web password fields
+    /// never satisfy the second condition.
+    private static func isLocalAuthenticationSheetField(_ element: AXUIElement, ownerPID: pid_t) -> Bool {
+        guard process(ownerPID, satisfies: appleSystemRequirement) else { return false }
+        return processIDs(executableName: "LocalAuthenticationRemoteService").contains { pid in
+            guard process(pid, satisfies: localAuthenticationServiceRequirement) else { return false }
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, axMessagingTimeoutSeconds)
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+                  let value else {
+                return false
+            }
+            return CFEqual(value, element)
+        }
+    }
+
+    private static func processIDs(executableName: String) -> [pid_t] {
+        var pids = [pid_t](repeating: 0, count: 4096)
+        let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard count > 0 else { return [] }
+        return pids.prefix(Int(count)).filter { pid in
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+            let path = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            return (path as NSString).lastPathComponent == executableName
+        }
+    }
+
+    private static func isTrustedAuthorizationDialogProcess(pid: pid_t) -> Bool {
+        process(pid, satisfies: authorizationDialogRequirement)
+    }
+
+    static func process(_ pid: pid_t, satisfies requirement: SecRequirement?) -> Bool {
+        guard pid > 0, let req = requirement else { return false }
+        let attrs: [CFString: Any] = [kSecGuestAttributePid: NSNumber(value: pid)]
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &code) == errSecSuccess,
+              let code else {
+            return false
+        }
+        return SecCodeCheckValidity(code, [], req) == errSecSuccess
     }
 
     private static func isTrustedLoginWindowProcess(pid: pid_t) -> Bool {

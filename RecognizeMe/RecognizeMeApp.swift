@@ -193,6 +193,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private let options = AgentLaunchOptions.parse(CommandLine.arguments)
     private var pipelineRuntime: RecognitionPipelineRuntime?
     private var agent: LockScreenUnlockAgent?
+    private var dialogUnlocker: AuthorizationDialogUnlocker?
     #if DEBUG
     private var step0Controller: LockScreenIslandController?
     #endif
@@ -282,6 +283,9 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         self.agent = unlockAgent
 
         unlockAgent.start()
+        let unlocker = AuthorizationDialogUnlocker(agent: unlockAgent)
+        unlocker.start()
+        self.dialogUnlocker = unlocker
         installDistributedIPCObservers()
 
         // Start Sparkle 2 automatic updater (launch check + 24-hour background schedule, silent download).
@@ -297,7 +301,8 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         unlockAgent.onScreenUnlocked = { [weak updater] in
             updater?.handleScreenUnlocked()
         }
-        updater.start(performInitialBackgroundCheck: !options.checkForUpdatesOnLaunch)
+        // Local fork: automatic updates stay off, otherwise an upstream release would silently
+        // replace this build and remove the authorization-dialog unlock.
 
         let launchedAsLoginItem = Self.wasLaunchedAsLoginItem()
         let hasExplicitLaunchAction = options.checkForUpdatesOnLaunch
@@ -392,6 +397,7 @@ final class RecognizeMeAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationWillTerminate(_ notification: Notification) {
         sparkleUpdater?.stop()
+        dialogUnlocker?.stop()
         commandServer.stop()
         removeDistributedIPCObservers()
         captureCoordinator?.shutdown(reason: "app_terminated")

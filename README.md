@@ -1,3 +1,16 @@
+> [!WARNING]
+> **Modified version** (December 2026, GPL-3.0) of [RyoShiori/RecognizeMe](https://github.com/RyoShiori/RecognizeMe), not maintained or endorsed by the original author.
+>
+> It also answers macOS password prompts automatically **while the Mac is unlocked**: on a face match it presses "Use Password…", types your login password and confirms. Any program that raises such a prompt while you are in front of the camera can therefore get it approved. A webcam face check is weaker than Touch ID. Use at your own risk.
+>
+> - Tested only with the System Settings (Touch ID style) sheet on macOS 27.3, Apple Silicon. Classic `SecurityAgent` dialogs are untested.
+> - The "Use Password…" button is recognised in English and Italian only.
+> - Automatic updates are disabled. A manual "Check for Updates" can replace this build with the official one.
+> - No installer is provided: build it in Xcode with your own signing team (`git lfs` and submodules required).
+> - Turn the new behaviour off with `defaults write ryo.RecognizeMe authorizationDialogUnlockEnabled -bool NO`.
+>
+> The installation and download links below point to the **original** app.
+
 <div align="center">
   <p>
     <picture>
